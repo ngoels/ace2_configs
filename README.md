@@ -1,0 +1,34 @@
+# ACE 2 Pro on the Elegoo Centauri Carbon 1
+
+Config files and printed parts for an Anycubic ACE 2 Pro on an Elegoo Centauri Carbon 1
+running [OpenCentauri COSMOS](https://github.com/OpenCentauri/cosmos) with
+[AFC](https://github.com/AFCProject/AFC-Klipper-Add-On).
+
+These files match one printer. Don't copy them unchanged: the serial port, tube lengths
+and the SAVE_CONFIG block (PID, bed mesh, input shaper, Z) differ on every machine.
+
+## config/
+
+| File | What it does |
+|---|---|
+| `ace2.cfg` | ACE 2 Pro, hub, dryer menu, purge, bypass, hot unload, print end, sensor popup |
+| `grumpyscreen.cfg` | Buttons on the printer's screen |
+| `printer.cfg` | Main config, includes `ace2.cfg` and `smart_spoolscan.cfg` (not in this repo) |
+
+Requires `elegoo_canvas = False` under `[extras]` in `cosmos.conf`, then `REBOOT_MACHINE`.
+
+To install: with the printer idle, back up the old file, replace it, run `FIRMWARE_RESTART`.
+
+`PURGE`, `MANUAL_UNLOAD_FILAMENT` and `PRINT_END` in `ace2.cfg` replace the COSMOS macros
+with the same names. Compare them with COSMOS after an update.
+
+**Being tested:** the `PRINT_END` change, which unloads the ACE lane right after the last
+line because the filament jammed at the end of prints.
+
+## models/
+
+| File | What it is |
+|---|---|
+| `ACE_shelf_cover_full.stl` | Cover that stiffens the shelf under the ACE feet (print two) |
+| `ACE_shelf_cover_x2.3mf` | The same cover, two on one plate |
+| `ACE_cover_band_sleeve.stl` | Sleeve that hides a print fault on the cover |
