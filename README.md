@@ -29,16 +29,20 @@ line because the filament jammed at the end of prints.
 
 | File | What it does |
 |---|---|
-| `afc-synced-unload.patch` | AFC change for the ACE 2: the ACE pulls while the extruder retracts, then a slow pull until the toolhead sensor is clear, then full speed. The ACE never pushes during or after a failed unload. |
+| `afc-synced-unload.patch` | AFC change for the ACE 2: the ACE pulls while the extruder retracts, then a slow pull if the toolhead sensor still sees filament, then full speed. The ACE never pushes during or after a failed unload. |
 
-**Not tested on a printer yet**, only in AFC's test suite (12 new tests, all existing ones
-pass). Made for the AFC that COSMOS ships (ebecaed) with `AFC_ACE.py` / `AFC_ACE2.py` from
+**Being tested on the printer since 1 Jan 2027:** single loads and unloads work (PLA and
+matte PLA), a long print with many colour changes is still running. An unload takes about
+27-28 s instead of 23 s. AFC's test suite passes, including 14 new tests.
+
+Made for the AFC that COSMOS ships (ebecaed) with `AFC_ACE.py` / `AFC_ACE2.py` from
 AFC commit 16bfb2b (first version of PR 1002). It does not apply to current AFC main.
 Apply with `git apply`. The patch contains CRLF line endings on purpose (AFC's files use
 them), so don't copy it as text.
 
 On by default for the ACE 2. Switch it off with `synced_unload: False` in `[AFC_ACE2 Ace2_1]`.
-Optional: `synced_unload_speed` (default 20 mm/s), `synced_unload_length` (60 mm),
+Optional: `synced_unload_speed` (default 20 mm/s, 30 used here), `synced_unload_length`
+(default 60 mm, 40 used here),
 `synced_unload_tries` (3). Remove these lines if you go back to an unpatched AFC, because
 Klipper refuses options it doesn't know.
 

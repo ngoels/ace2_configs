@@ -1,17 +1,19 @@
 diff --git a/extras/AFC_ACE.py b/extras/AFC_ACE.py
-index 0d46be8..c8b6f64 100644
+index 0d46be8..ce6ab5f 100644
 --- a/extras/AFC_ACE.py
 +++ b/extras/AFC_ACE.py
-@@ -79,6 +79,8 @@ SENSOR_POLL_S = 0.02
+@@ -79,6 +79,10 @@ SENSOR_POLL_S = 0.02
  # The unit drops a stop sent within ~250 ms of the move it ends (its setup
  # delay), so a stop is confirmed against the status and resent.
  STOP_CONFIRM_TRIES = 3
++# Status poll period (s) of the short moves at the start of a synced unload.
++SYNCED_POLL_S = 0.15
 +# Slot states in which the unit drives filament towards the toolhead.
 +PUSHING_STATES = ("feeding", "assisting", "preloading")
  # Times a long load feed that ends in feed_error is resent for what it has left.
  LOAD_FEED_ERROR_RESENDS = 2
  # Seconds a Loaded lane's slot must read empty on every settled poll before the
-@@ -191,6 +193,9 @@ class afcACE(afcUnit):
+@@ -191,6 +195,9 @@ class afcACE(afcUnit):
      _uses_firmware_rfid = True
      stage_initial_dist = 0.0
  
@@ -21,7 +23,7 @@ index 0d46be8..c8b6f64 100644
      def __init__(self, config: ConfigWrapper) -> None:
          """
          Configure the ACE unit and register its gcode commands.
-@@ -231,6 +236,17 @@ class afcACE(afcUnit):
+@@ -231,6 +238,17 @@ class afcACE(afcUnit):
          self.reactive_feed_threshold = config.getfloat("reactive_feed_threshold", 5.0, minval=0.5)
          self.reactive_unwind_poll_interval = config.getfloat("reactive_unwind_poll_interval", 0.05,
                                                               minval=0.01)
@@ -39,7 +41,7 @@ index 0d46be8..c8b6f64 100644
          # Max seconds to wait for the unit's own load-to-toolhead-and-back
          # cycle; scales with PTFE / hub distance.
          self.prep_ready_timeout = config.getfloat("prep_ready_timeout", 90.0, minval=1.0)
-@@ -2369,7 +2385,11 @@ class afcACE(afcUnit):
+@@ -2369,7 +2387,11 @@ class afcACE(afcUnit):
          """
          afc = self.afc
          cur_lane.status = AFCLaneState.TOOL_UNLOADING
@@ -51,7 +53,7 @@ index 0d46be8..c8b6f64 100644
              afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
              cur_lane.disable_buffer()
              cur_lane.sync_to_extruder(gcmd=gcmd)
-@@ -2393,8 +2413,13 @@ class afcACE(afcUnit):
+@@ -2393,8 +2415,13 @@ class afcACE(afcUnit):
  
              self._set_hub_state(cur_lane, False)
              afc.save_vars()
@@ -65,7 +67,7 @@ index 0d46be8..c8b6f64 100644
              # finish_unload (also called by AFC.py for every unload_sequence exit,
              # including custom_unload_cmd/heating-error paths that skip this method)
              # repeats this; harmless, since both calls are idempotent.
-@@ -2440,7 +2465,8 @@ class afcACE(afcUnit):
+@@ -2440,7 +2467,8 @@ class afcACE(afcUnit):
          if -moved >= self.reactive_unwind_threshold:
              self._reactive_pulse(slot, -moved, self._ace.unwind_filament, self.retract_speed,
                                   "unwind", state, current, moved)
@@ -75,7 +77,7 @@ index 0d46be8..c8b6f64 100644
              self._reactive_pulse(slot, moved, self._ace.feed_filament, self.feed_speed,
                                   "feed", state, current, moved)
          # else: within tolerance, nothing to correct this poll.
-@@ -2868,6 +2894,174 @@ class afcACE(afcUnit):
+@@ -2868,6 +2896,186 @@ class afcACE(afcUnit):
              afc.reactor.pause(afc.reactor.monotonic() + 0.5)
          return True
  
@@ -210,7 +212,8 @@ index 0d46be8..c8b6f64 100644
 +                             gcmd: AFCGcmd) -> Optional[float]:
 +        """
 +        Free the tip from the toolhead: synced retract, then a slow unwind, until
-+        the toolhead sensor is clear. Repeats only ever pull, never push.
++        the toolhead sensor is clear. When the retract alone cleared it, the slow
++        unwind is skipped. Repeats only ever pull, never push.
 +
 +        :param cur_lane: Lane being unloaded.
 +        :param cur_extruder: Its extruder.
@@ -226,11 +229,22 @@ index 0d46be8..c8b6f64 100644
 +        reported: Optional[float] = None
 +        for attempt in range(1, self.synced_unload_tries + 1):
 +            reeled = self._synced_retract(cur_extruder, slot, distance)
-+            self._wait_for_ace_ready()
-+            self._ace.unwind_filament(slot, length, speed)
-+            moved = self._wait_for_feed_complete(slot, length, speed)
-+            reported = self._last_feed_length(slot)
++            # The sensor sits before the gears, so a clear one means the tip has left both.
 +            clear = not cur_lane.get_toolhead_pre_sensor_state()
++            self._log_delta(f"ACE unload: synced retract {attempt}/{self.synced_unload_tries} "
++                            f"done, sensor clear: {clear}")
++            if clear:
++                return reeled
++            self._wait_for_ace_ready(poll_interval=SYNCED_POLL_S)
++            self._ace.unwind_filament(slot, length, speed)
++            moved = self._wait_for_feed_complete(slot, length, speed,
++                                                 poll_interval=SYNCED_POLL_S)
++            clear = not cur_lane.get_toolhead_pre_sensor_state()
++            if not clear:
++                # Quick polls may see the end too early: decide only once the unit is at rest.
++                self._wait_for_ace_ready(poll_interval=SYNCED_POLL_S)
++                clear = not cur_lane.get_toolhead_pre_sensor_state()
++            reported = self._last_feed_length(slot)
 +            self._log_delta(f"ACE unload: slow pull {attempt}/{self.synced_unload_tries}, "
 +                            f"motion seen: {moved}, unit reports: {reported}, slot error: "
 +                            f"{self._last_move_error}, sensor clear: {clear}")
@@ -250,7 +264,7 @@ index 0d46be8..c8b6f64 100644
      def _clear_toolhead_sensor(
          self, cur_lane: AFCLane, cur_extruder: Any, slot: int, retract_dist: float,
          gcmd: AFCGcmd
-@@ -2953,7 +3147,18 @@ class afcACE(afcUnit):
+@@ -2953,7 +3161,18 @@ class afcACE(afcUnit):
              if (cur_extruder.tool_start == "buffer"
                  and not self._collapse_buffer(cur_lane, slot, gcmd=gcmd)):
                  return False
@@ -270,7 +284,7 @@ index 0d46be8..c8b6f64 100644
                  self._log_delta('ACE unload: retracting tool_stn_unload/2 (pre-unwind)')
                  afc.move_e_pos(cur_extruder.tool_stn_unload * -0.5, cur_extruder.tool_unload_speed,
                                 "ACE STN unload", wait_tool=True)
-@@ -4249,7 +4454,9 @@ class afcACE(afcUnit):
+@@ -4249,7 +4468,9 @@ class afcACE(afcUnit):
          """
          if explicit:
              self._assist_suppressed.discard(slot)
@@ -281,7 +295,7 @@ index 0d46be8..c8b6f64 100644
              return
          if not (self._ace and self._ace.connected):
              return
-@@ -4393,6 +4600,9 @@ class afcACE(afcUnit):
+@@ -4393,6 +4614,9 @@ class afcACE(afcUnit):
          if (slot is not None
              and slot in self._assist_suppressed):
              return  # manually stopped via AFC_ACE_FEED_ASSIST, leave it off
@@ -291,6 +305,29 @@ index 0d46be8..c8b6f64 100644
          if (slot is not None
              and lane is not None
              and self._use_feed_assist(lane)
+@@ -4505,7 +4729,7 @@ class afcACE(afcUnit):
+             and self._use_feed_assist(lane)):
+             self.afc.reactor.register_callback(lambda et, n=name: self._reconcile_feed_assist(n))
+ 
+-    def _wait_for_ace_ready(self, timeout: float = 30.0) -> bool:
++    def _wait_for_ace_ready(self, timeout: float = 30.0, poll_interval: float = 0.5) -> bool:
+         """
+         Wait for the overall ACE status to be 'ready' before sending commands.
+ 
+@@ -4520,12 +4744,12 @@ class afcACE(afcUnit):
+ 
+         :param timeout: Maximum time in seconds to wait for 'ready' before
+             logging a warning and proceeding anyway.
++        :param poll_interval: Seconds between status polls.
+         :return bool: True if the unit reached 'ready', else False.
+         """
+         if (self._ace is None
+             or not self._ace.connected):
+             return False
+-        poll_interval = 0.5
+         elapsed = 0.0
+         while elapsed < timeout:
+             try:
 diff --git a/extras/AFC_ACE2.py b/extras/AFC_ACE2.py
 index a2b9f64..ff21927 100644
 --- a/extras/AFC_ACE2.py
@@ -329,10 +366,10 @@ index a2b9f64..ff21927 100644
      # so the lane actually stages to the hub after a fresh insert settles.
 diff --git a/tests/test_AFC_ACE2_synced_unload.py b/tests/test_AFC_ACE2_synced_unload.py
 new file mode 100644
-index 0000000..78558c2
+index 0000000..eeba9b3
 --- /dev/null
 +++ b/tests/test_AFC_ACE2_synced_unload.py
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,238 @@
 +"""Synced unload of the ACE 2: never push, pull together, slow pull first."""
 +import pytest
 +
@@ -540,3 +577,34 @@ index 0000000..78558c2
 +    assert sim.unload() is True
 +    assert [x[:2] for x in sim.log] == [
 +        ("extruder", -2), ("extruder", -16.0), ("extruder", -32.0), ("ace", 790.0)]
++
++
++def test_sensor_clear_after_the_retract_skips_the_slow_pull():
++    sim = Sim(gears=0.5)
++    assert sim.unload() is True
++    assert sim.log == [
++        ("extruder", -2, "ready"),
++        ("extruder", -48.0, "rollback_assisting"),
++        ("ace", 766.0, 100.0)]
++    assert sim.pushed == [] and sim.messages == []
++
++
++def test_sensor_that_clears_late_needs_no_second_pull():
++    """The quick polls end before the tip has passed the sensor."""
++    sim = Sim()
++    ready = sim.unit._wait_for_ace_ready
++    pulled = []
++
++    def sensor():
++        if any(x[0] == "ace" for x in sim.log) and not pulled:
++            return True
++        return sim.tip > 0
++
++    def wait(*args, **kw):
++        if any(x[0] == "ace" for x in sim.log):
++            pulled.append(1)
++        return ready(*args, **kw)
++    sim.lane.get_toolhead_pre_sensor_state = sensor
++    sim.unit._wait_for_ace_ready = wait
++    assert sim.unload() is True
++    assert [x[1:] for x in sim.log if x[0] == "ace"] == [(60.0, 20.0), (706.0, 100.0)]
