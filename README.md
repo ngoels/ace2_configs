@@ -17,6 +17,9 @@ and the SAVE_CONFIG block (PID, bed mesh, input shaper, Z) differ on every machi
 
 Requires `elegoo_canvas = False` under `[extras]` in `cosmos.conf`, then `REBOOT_MACHINE`.
 
+`ace2.cfg` on this branch needs the patched AFC (see patches/). Without the patch, remove the
+two `synced_unload_` lines, or Klipper won't start.
+
 To install: with the printer idle, back up the old file, replace it, run `FIRMWARE_RESTART`.
 
 `PURGE`, `MANUAL_UNLOAD_FILAMENT` and `PRINT_END` in `ace2.cfg` replace the COSMOS macros
