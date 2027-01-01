@@ -25,6 +25,21 @@ with the same names. Compare them with COSMOS after an update.
 **Being tested:** the `PRINT_END` change, which unloads the ACE lane right after the last
 line because the filament jammed at the end of prints.
 
+## patches/
+
+| File | What it does |
+|---|---|
+| `afc-synced-unload.patch` | AFC change for the ACE 2: the ACE pulls while the extruder retracts, then a slow pull until the toolhead sensor is clear, then full speed. The ACE never pushes during or after a failed unload. |
+
+**Not tested on a printer yet**, only in AFC's test suite (12 new tests, all existing ones
+pass). Made for the AFC that COSMOS ships (ebecaed) with `AFC_ACE.py` / `AFC_ACE2.py` from
+AFC commit 16bfb2b (first version of PR 1002). It does not apply to current AFC main.
+
+On by default for the ACE 2. Switch it off with `synced_unload: False` in `[AFC_ACE2 Ace2_1]`.
+Optional: `synced_unload_speed` (default 20 mm/s), `synced_unload_length` (60 mm),
+`synced_unload_tries` (3). Remove these lines if you go back to an unpatched AFC, because
+Klipper refuses options it doesn't know.
+
 ## models/
 
 | File | What it is |

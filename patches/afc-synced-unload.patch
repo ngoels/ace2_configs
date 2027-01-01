@@ -1,0 +1,543 @@
+diff --git a/extras/AFC_ACE.py b/extras/AFC_ACE.py
+index f6219d5..e853538 100644
+--- a/extras/AFC_ACE.py
++++ b/extras/AFC_ACE.py
+@@ -79,6 +79,8 @@ SENSOR_POLL_S = 0.02
+ # The unit drops a stop sent within ~250 ms of the move it ends (its setup
+ # delay), so a stop is confirmed against the status and resent.
+ STOP_CONFIRM_TRIES = 3
++# Slot states in which the unit drives filament towards the toolhead.
++PUSHING_STATES = ("feeding", "assisting", "preloading")
+ # Times a long load feed that ends in feed_error is resent for what it has left.
+ LOAD_FEED_ERROR_RESENDS = 2
+ # Seconds a Loaded lane's slot must read empty on every settled poll before the
+@@ -191,6 +193,9 @@ class afcACE(afcUnit):
+     _uses_firmware_rfid = True
+     stage_initial_dist = 0.0
+
++    # Only the ACE 2 has a reverse assist, so only it uses the synced unload by default.
++    _synced_unload_default = False
++
+     def __init__(self, config: ConfigWrapper) -> None:
+         """
+         Configure the ACE unit and register its gcode commands.
+@@ -231,6 +236,17 @@ class afcACE(afcUnit):
+         self.reactive_feed_threshold = config.getfloat("reactive_feed_threshold", 5.0, minval=0.5)
+         self.reactive_unwind_poll_interval = config.getfloat("reactive_unwind_poll_interval", 0.05,
+                                                              minval=0.01)
++        # Synced unload: the unit takes up what the extruder pushes back while it pushes, a
++        # slow unwind then clears the toolhead sensor, and only a clear sensor starts the
++        # full-speed unwind. The unit never pushes between unload start and the next load.
++        self.synced_unload = config.getboolean("synced_unload", self._synced_unload_default)
++        self.synced_unload_speed = config.getfloat("synced_unload_speed", 20.0, minval=5.0,
++                                                   maxval=50.0)
++        self.synced_unload_length = config.getfloat("synced_unload_length", 60.0, minval=10.0,
++                                                    maxval=200.0)
++        self.synced_unload_tries = config.getint("synced_unload_tries", 3, minval=1, maxval=10)
++        # Slots whose unload failed: assist stays off until a load or a resumed print.
++        self._assist_blocked: set[int] = set()
+         # Max seconds to wait for the unit's own load-to-toolhead-and-back
+         # cycle; scales with PTFE / hub distance.
+         self.prep_ready_timeout = config.getfloat("prep_ready_timeout", 90.0, minval=1.0)
+@@ -2369,7 +2385,11 @@ class afcACE(afcUnit):
+         """
+         afc = self.afc
+         cur_lane.status = AFCLaneState.TOOL_UNLOADING
++        unloaded = False
+         try:
++            if (self.synced_unload
++                and not self._ensure_not_pushing(cur_lane, gcmd=gcmd)):
++                return False
+             afc.move_e_pos(-2, cur_extruder.tool_unload_speed, "Quick Pull", wait_tool=False)
+             cur_lane.disable_buffer()
+             cur_lane.sync_to_extruder(gcmd=gcmd)
+@@ -2393,8 +2413,13 @@ class afcACE(afcUnit):
+
+             self._set_hub_state(cur_lane, False)
+             afc.save_vars()
++            unloaded = True
+             return True
+         finally:
++            if (self.synced_unload
++                and not unloaded):
++                # Before finish_unload lifts the watchdog's guard, or it pushes again.
++                self._assist_blocked.add(self._get_slot(cur_lane.name))
+             # finish_unload (also called by AFC.py for every unload_sequence exit,
+             # including custom_unload_cmd/heating-error paths that skip this method)
+             # repeats this; harmless, since both calls are idempotent.
+@@ -2440,7 +2465,8 @@ class afcACE(afcUnit):
+         if -moved >= self.reactive_unwind_threshold:
+             self._reactive_pulse(slot, -moved, self._ace.unwind_filament, self.retract_speed,
+                                  "unwind", state, current, moved)
+-        elif moved >= self.reactive_feed_threshold:
++        elif (moved >= self.reactive_feed_threshold
++              and not self.synced_unload):
+             self._reactive_pulse(slot, moved, self._ace.feed_filament, self.feed_speed,
+                                  "feed", state, current, moved)
+         # else: within tolerance, nothing to correct this poll.
+@@ -2871,6 +2897,174 @@ class afcACE(afcUnit):
+             afc.reactor.pause(afc.reactor.monotonic() + 0.5)
+         return True
+
++    def _assist_is_blocked(self, slot: int) -> bool:
++        """
++        True while assist must stay off because the slot's unload failed. A load
++        clears it (explicit start), and so does the print running again.
++
++        :param slot: 0-based ACE slot index.
++        :return bool: True when assist must not start.
++        """
++        if slot not in self._assist_blocked:
++            return False
++        function = self.afc.function
++        if (self._operation_active
++            or self.afc.error_state
++            or not function.in_print()
++            or function.is_paused()):
++            return True
++        self._assist_blocked.discard(slot)
++        return False
++
++    def _slot_state(self, hw_status: Any, slot: int) -> Optional[str]:
++        """
++        A slot's motor state from a status reply.
++
++        :param hw_status: status dict from the ACE get_status call.
++        :param slot: 0-based ACE slot index.
++        :return Optional[str]: the state, or None when the reply doesn't hold it.
++        """
++        try:
++            state = hw_status["slots"][slot]["slot_status"]
++        except (KeyError, IndexError, TypeError):
++            return None
++        return str(state)
++
++    def _confirm_slot_idle(self, slot: int) -> bool:
++        """
++        Send the slot's stop, whatever assist state is tracked, until the unit
++        itself reports that the slot drives nothing. The status decides, not the
++        stop's reply: the unit may refuse a stop for a slot that is idle already.
++
++        :param slot: 0-based ACE slot index.
++        :return bool: True once the unit reports the slot at rest.
++        """
++        for _ in range(STOP_CONFIRM_TRIES):
++            try:
++                self._ace.stop_feed_assist_sync(slot)
++            except Exception as e:
++                self.logger.debug(f"ACE {self.name}: stop on slot {slot}: {e}")
++            try:
++                status = self._ace.get_status(timeout=2.0)
++                state = self._slot_state(status, slot)
++                if (state is not None
++                    and state not in PUSHING_STATES
++                    and state not in ("rollback", "rollback_assisting")
++                    and status.get("status") != "busy"):
++                    self._feed_assist_active.discard(slot)
++                    return True
++                self.logger.debug(f"ACE {self.name}: slot {slot} still {state} after a stop")
++            except Exception as e:
++                self.logger.debug(f"ACE {self.name}: no status after stopping slot {slot}: {e}")
++            self.afc.reactor.pause(self.afc.reactor.monotonic() + 0.3)
++        return False
++
++    def _ensure_not_pushing(self, cur_lane: AFCLane, *, gcmd: AFCGcmd) -> bool:
++        """
++        Gate in front of every unload move: go on only once the unit confirms
++        that the lane's slot is not pushing.
++
++        :param cur_lane: Lane being unloaded.
++        :param gcmd: command context this unload is running under, if any.
++        :return bool: True when safe; False otherwise (failure handled via
++            handle_lane_failure).
++        """
++        slot = self._get_slot(cur_lane.name)
++        if (self._ace
++            and self._ace.connected):
++            self._wait_for_ace_ready()
++            if self._confirm_slot_idle(slot):
++                return True
++        afc = self.afc
++        message = (f"{cur_lane.name}: the ACE did not confirm that it stopped pushing, so the "
++                   f"unload was not started.\nCheck the ACE, then run "
++                   f"TOOL_UNLOAD LANE={cur_lane.name} again.")
++        afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(), gcmd=gcmd)
++        return False
++
++    def _synced_retract(self, cur_extruder: Any, slot: int, distance: float) -> float:
++        """
++        Push `distance` back with the extruder while the unit takes it up: with
++        its reverse assist, or with an unwind of the same length if it refuses.
++
++        :param cur_extruder: Extruder that holds the filament.
++        :param slot: 0-based ACE slot index.
++        :param distance: mm to retract.
++        :return float: mm the unit is taken to have reeled in.
++        """
++        afc = self.afc
++        speed = cur_extruder.tool_unload_speed
++        reverse = False
++        start = getattr(self._ace, "start_rollback_assist", None)
++        if start is not None:
++            try:
++                start(slot, speed=self.synced_unload_speed)
++                state = self._slot_state(self._ace.get_status(timeout=2.0), slot)
++                reverse = state == "rollback_assisting"
++                self._log_delta(f"ACE unload: reverse assist, slot state {state}")
++            except Exception as e:
++                self._log_delta(f"ACE unload: reverse assist failed: {e}")
++        if reverse:
++            try:
++                afc.move_e_pos(-distance, speed, "ACE synced unload", wait_tool=True)
++            finally:
++                stopped = self._confirm_slot_idle(slot)
++            if not stopped:
++                error_str = "the reverse assist did not stop"
++                raise ACESerialError(error_str)
++            # How much went into the unit's buffer instead is unknown: count half.
++            return distance / 2
++        if start is not None:
++            # An assist that was accepted but not seen running must not overlap the unwind.
++            if not self._confirm_slot_idle(slot):
++                error_str = "the reverse assist did not stop"
++                raise ACESerialError(error_str)
++        self._ace.unwind_filament(slot, distance, self.synced_unload_speed)
++        afc.move_e_pos(-distance, speed, "ACE synced unload", wait_tool=True)
++        self._wait_for_feed_complete(slot, distance, self.synced_unload_speed)
++        return distance
++
++    def _synced_unload_start(self, cur_lane: AFCLane, cur_extruder: Any, slot: int, *,
++                             gcmd: AFCGcmd) -> Optional[float]:
++        """
++        Free the tip from the toolhead: synced retract, then a slow unwind, until
++        the toolhead sensor is clear. Repeats only ever pull, never push.
++
++        :param cur_lane: Lane being unloaded.
++        :param cur_extruder: Its extruder.
++        :param slot: 0-based ACE slot index.
++        :param gcmd: command context this unload is running under, if any.
++        :return Optional[float]: mm unwound in the pass that cleared the sensor, or
++            None when it never cleared (failure handled via handle_lane_failure).
++        """
++        afc = self.afc
++        length, speed = self.synced_unload_length, self.synced_unload_speed
++        distance = cur_extruder.tool_stn_unload * 1.5
++        moved = False
++        reported: Optional[float] = None
++        for attempt in range(1, self.synced_unload_tries + 1):
++            reeled = self._synced_retract(cur_extruder, slot, distance)
++            self._wait_for_ace_ready()
++            self._ace.unwind_filament(slot, length, speed)
++            moved = self._wait_for_feed_complete(slot, length, speed)
++            reported = self._last_feed_length(slot)
++            clear = not cur_lane.get_toolhead_pre_sensor_state()
++            self._log_delta(f"ACE unload: slow pull {attempt}/{self.synced_unload_tries}, "
++                            f"motion seen: {moved}, unit reports: {reported}, slot error: "
++                            f"{self._last_move_error}, sensor clear: {clear}")
++            if clear:
++                return reeled + length
++            distance = cur_extruder.tool_stn_unload
++        message = (f"{cur_lane.name} is still at {cur_extruder.name}'s toolhead sensor after "
++                   f"{self.synced_unload_tries} slow pulls (ACE motion seen: "
++                   f"{'yes' if moved else 'NO'}, length it reports: {reported}).\n"
++                   f"The ACE has stopped and will not push. Clear the toolhead by hand or run "
++                   f"TOOL_UNLOAD LANE={cur_lane.name} again.")
++        if afc.function.in_print():
++            message += "\nOnce cleared, click resume to continue printing"
++        afc.error.handle_lane_failure(cur_lane, message, pause=afc.function.in_print(), gcmd=gcmd)
++        return None
++
+     def _clear_toolhead_sensor(
+         self, cur_lane: AFCLane, cur_extruder: Any, slot: int, retract_dist: float,
+         gcmd: AFCGcmd
+@@ -2956,7 +3150,18 @@ class afcACE(afcUnit):
+             if (cur_extruder.tool_start == "buffer"
+                 and not self._collapse_buffer(cur_lane, slot, gcmd=gcmd)):
+                 return False
+-            if cur_extruder.tool_stn_unload > 0:
++            if (self.synced_unload
++                and cur_extruder.tool_start != "buffer"
++                and cur_extruder.tool_stn_unload > 0):
++                # The cut's own unwind pulses are done (ready above); check again that
++                # nothing pushes before the extruder moves.
++                if not self._ensure_not_pushing(cur_lane, gcmd=gcmd):
++                    return False
++                done = self._synced_unload_start(cur_lane, cur_extruder, slot, gcmd=gcmd)
++                if done is None:
++                    return False
++                retract_dist = max(0.0, retract_dist - done)
++            elif cur_extruder.tool_stn_unload > 0:
+                 self._log_delta('ACE unload: retracting tool_stn_unload/2 (pre-unwind)')
+                 afc.move_e_pos(cur_extruder.tool_stn_unload * -0.5, cur_extruder.tool_unload_speed,
+                                "ACE STN unload", wait_tool=True)
+@@ -4252,7 +4457,9 @@ class afcACE(afcUnit):
+         """
+         if explicit:
+             self._assist_suppressed.discard(slot)
+-        elif slot in self._assist_suppressed:
++            self._assist_blocked.discard(slot)
++        elif (slot in self._assist_suppressed
++              or self._assist_is_blocked(slot)):
+             return
+         if not (self._ace and self._ace.connected):
+             return
+@@ -4396,6 +4603,9 @@ class afcACE(afcUnit):
+         if (slot is not None
+             and slot in self._assist_suppressed):
+             return  # manually stopped via AFC_ACE_FEED_ASSIST, leave it off
++        if (slot is not None
++            and self._assist_is_blocked(slot)):
++            return  # its unload failed, don't push against filament being cleared
+         if (slot is not None
+             and lane is not None
+             and self._use_feed_assist(lane)
+diff --git a/extras/AFC_ACE2.py b/extras/AFC_ACE2.py
+index 20a0a7f..3a843be 100644
+--- a/extras/AFC_ACE2.py
++++ b/extras/AFC_ACE2.py
+@@ -1250,16 +1250,20 @@ class ACE2Connection(ACEConnection):
+             self._maybe_log_rx(response, "ACE2")
+             self._handle_response(response)
+
+-    def start_rollback_assist(self, slot_index: int, timeout: float = 2.0) -> Any:
++    def start_rollback_assist(self, slot_index: int, timeout: float = 2.0,
++                              speed: Optional[float] = None) -> Any:
+         """
+         Enable rollback assist for a slot and wait for ACK.
+
+         :param slot_index: 0-based slot index.
+         :param timeout: Seconds to wait for the ACK.
++        :param speed: Reel-in speed in mm/s; the encoder's default when None.
+         :return Any: The response result payload.
+         """
+-        return self.send_command("start_rollback_assist", params={"index": slot_index},
+-                                 timeout=timeout)
++        params: Dict[str, Any] = {"index": slot_index}
++        if speed is not None:
++            params["speed"] = speed
++        return self.send_command("start_rollback_assist", params=params, timeout=timeout)
+
+     def enable_rfid(self) -> None:
+         """
+@@ -1285,6 +1289,7 @@ class afcACE2(afcACE):
+     swaps the serial transport to the V2 protocol."""
+
+     _LOGO_TITLE = "ACE 2 PRO"
++    _synced_unload_default = True
+     # Unlike V1, the ACE 2's insert preload only grips the filament at the slot;
+     # it does not advance it to the hub. Defer to prep_post_load's dist_hub feed
+     # so the lane actually stages to the hub after a fresh insert settles.
+diff --git a/tests/test_AFC_ACE2_synced_unload.py b/tests/test_AFC_ACE2_synced_unload.py
+new file mode 100644
+index 0000000..78558c2
+--- /dev/null
++++ b/tests/test_AFC_ACE2_synced_unload.py
+@@ -0,0 +1,207 @@
++"""Synced unload of the ACE 2: never push, pull together, slow pull first."""
++import pytest
++
++from tests.ace_helpers import (TIMEOUT, Hook, LaneSpec, ace_error, make_ace2_unit, make_gcmd)
++
++
++class Sim:
++    """ACE 2, extruder and toolhead sensor with a filament tip that really moves.
++
++    tip: mm of filament below the sensor (> 0: the sensor sees it). The gears hold
++    the filament while tip > gears. ACE travel moves the tip only when not `stuck`."""
++
++    def __init__(self, tip=33.0, gears=10.0, stuck=0, refuse_reverse=False, tracked=True,
++                 stop_works=True, **kw):
++        self.unit = make_ace2_unit(
++            lanes=[LaneSpec("lane1", slot=1, prep=True, load=True, tool_loaded=True)],
++            feed_assist_active=[1] if tracked else [], in_print=True, printing=True,
++            paused=False, **kw)
++        self.lane = self.unit.lanes["lane1"]
++        self.ext = self.lane.extruder_obj
++        self.ext.tool_stn_unload, self.ext.tool_unload_speed = 32.0, 15.0
++        self.lane.hub_obj.afc_unload_bowden_length = 790.0
++        self.lane.hub_obj.switch_pin = "PC0"
++        self.tip, self.gears, self.stuck = tip, gears, stuck
++        self.state, self.busy, self.stop_works = "assisting", 0, stop_works
++        self.log, self.pushed, self.last = [], [], 0.0
++        self.unit.afc.move_e_pos = Hook(self.extrude)
++        self.lane.get_toolhead_pre_sensor_state = lambda: self.tip > 0
++        self.unit.afc.error.handle_lane_failure = Hook(self.failed)
++        self.messages = []
++        link = self.unit._ace
++        link.set_reply("get_status", self.status)
++        link.set_reply("stop_feed_assist", self.stop)
++        link.set_reply("start_feed_assist", lambda p: self.push("start_feed_assist"))
++        link.set_reply("feed_filament", lambda p: self.push("feed_filament"))
++        link.set_reply("start_rollback_assist",
++                       ace_error(2, "error_2") if refuse_reverse else self.reverse)
++        link.set_reply("unwind_filament", self.unwind)
++        link.set_reply("get_feed_info", lambda p: {"feed_info": [
++            {"length": self.last} for _ in range(4)]})
++
++    def failed(self, lane, message, pause=True, gcmd=None):
++        self.messages.append(message)
++        self.unit.afc.error_state = True
++        self.unit.afc.function._paused = True
++        self.unit.afc.function.is_paused = lambda: True
++
++    def status(self, _):
++        slots = [{"index": i, "status": "ready", "slot_status": "ready"} for i in range(4)]
++        if self.busy:
++            self.busy -= 1
++            slots[1]["slot_status"] = "rollback"
++            return {"status": "busy", "slots": slots}
++        slots[1]["slot_status"] = self.state
++        return {"status": "ready", "slots": slots}
++
++    def stop(self, _):
++        if self.stop_works:
++            self.state = "ready"
++        return {}
++
++    def push(self, what):
++        self.pushed.append(what)
++        self.state = "assisting"
++        return {}
++
++    def reverse(self, _):
++        self.state = "rollback_assisting"
++        return {}
++
++    def pull(self, mm):
++        if self.stuck <= 0 and self.tip <= self.gears:
++            self.tip -= mm
++
++    def unwind(self, p):
++        assert self.state not in ("assisting", "feeding"), "pull while pushing"
++        self.log.append(("ace", p["length"], p["speed"]))
++        self.busy, self.last = 3, 0.0 if self.stuck > 0 else p["length"]
++        self.pull(p["length"])
++        self.stuck -= 1
++        return {}
++
++    def extrude(self, mm, speed, log="", wait_tool=False):
++        assert self.state not in ("assisting", "feeding"), "extruder moved while ACE pushed"
++        assert mm < 0, "extruder pushed towards the nozzle"
++        self.log.append(("extruder", mm, self.state))
++        self.tip = max(self.tip + mm, min(self.tip, self.gears - 1))
++
++    def unload(self):
++        self.unit.prepare_unload(self.lane, None, None)
++        try:
++            return self.unit.unit_unload_lane(self.lane, self.ext, gcmd=make_gcmd())
++        finally:
++            self.unit.finish_unload(self.lane)
++
++    def sent(self, name):
++        return [p for m, p in self.unit._ace.commands if m == name]
++
++
++def test_normal_unload_pulls_together_then_slow_then_fast():
++    sim = Sim()
++    assert sim.unload() is True
++    assert sim.log == [
++        ("extruder", -2, "ready"),
++        ("extruder", -48.0, "rollback_assisting"),
++        ("ace", 60.0, 20.0),
++        ("ace", 706.0, 100.0)]
++    assert sim.pushed == [] and sim.messages == []
++    assert sim.sent("start_rollback_assist") == [{"index": 1, "speed": 20.0}]
++
++
++@pytest.mark.parametrize("tracked", [True, False])
++def test_stop_is_sent_even_when_afc_thinks_assist_is_off(tracked):
++    """Gap 1: the unit pushes although AFC tracks the assist as off."""
++    sim = Sim(tracked=tracked)
++    assert sim.state == "assisting"
++    assert sim.unload() is True
++    assert sim.pushed == []
++
++
++def test_unconfirmed_stop_pauses_before_anything_moves():
++    """Gap 2: the unit acknowledges the stop but goes on pushing."""
++    sim = Sim(stop_works=False)
++    assert sim.unload() is False
++    assert sim.log == []
++    assert "did not confirm that it stopped pushing" in sim.messages[0]
++
++
++def test_lost_stop_replies_pause_before_anything_moves():
++    sim = Sim()
++    sim.unit._ace.set_reply("stop_feed_assist", TIMEOUT)
++    assert sim.unload() is False
++    assert sim.log == []
++
++
++def test_no_feed_when_the_cut_moves_the_extruder_forward():
++    """Gap 3: the reactive feed pulse."""
++    sim = Sim()
++    pos = sim.unit.afc.function.get_extruder_pos
++
++    def cut(lane, ext, gcmd=None):
++        pos.result = 12.0
++        sim.unit._reactive_assist_poll(sim.unit.afc.reactor.monotonic())
++    sim.unit.afc.do_tool_cut_tip_form = Hook(cut)
++    assert sim.unload() is True
++    assert sim.pushed == []
++
++
++def test_this_morning_stuck_filament_pauses_and_stays_off():
++    """31 Dec 07:01: filament never leaves; gap 4: no push after the error."""
++    sim = Sim(stuck=99)
++    assert sim.unload() is False
++    assert [x for x in sim.log if x[0] == "ace"] == [("ace", 60.0, 20.0)] * 3
++    assert "3 slow pulls" in sim.messages[0] and "will not push" in sim.messages[0]
++    for _ in range(5):  # heartbeats after the error
++        sim.unit._maybe_assist_watchdog()
++        sim.unit._reconcile_feed_assist("lane1")
++    assert sim.pushed == []
++    # RESET_FAILURE alone does not start it either while paused.
++    sim.unit.afc.error_state = False
++    sim.unit._reconcile_feed_assist("lane1")
++    assert sim.pushed == []
++    # The same lane printing again (resumed) gets its assist back.
++    sim.unit.afc.function.is_paused = lambda: False
++    sim.unit._reconcile_feed_assist("lane1")
++    assert sim.pushed == ["start_feed_assist"]
++
++
++def test_filament_that_frees_on_the_second_pull_unloads():
++    sim = Sim(stuck=1)
++    assert sim.unload() is True
++    assert [x[1:] for x in sim.log if x[0] == "ace"] == [
++        (60.0, 20.0), (60.0, 20.0), (714.0, 100.0)]
++    assert sim.pushed == [] and sim.messages == []
++
++
++def test_refused_reverse_assist_falls_back_to_a_matched_unwind():
++    sim = Sim(refuse_reverse=True)
++    assert sim.unload() is True
++    assert sim.log == [
++        ("extruder", -2, "ready"),
++        ("ace", 48.0, 20.0),
++        ("extruder", -48.0, "ready"),
++        ("ace", 60.0, 20.0),
++        ("ace", 682.0, 100.0)]
++
++
++def test_acknowledged_but_not_running_reverse_assist_falls_back():
++    sim = Sim()
++    sim.unit._ace.set_reply("start_rollback_assist", {})
++    assert sim.unload() is True
++    assert sim.log[1] == ("ace", 48.0, 20.0)
++
++
++def test_explicit_load_start_clears_the_block():
++    sim = Sim(stuck=99)
++    sim.unload()
++    sim.unit._start_feed_assist(1, explicit=True)
++    assert sim.pushed == ["start_feed_assist"]
++    assert sim.unit._assist_blocked == set()
++
++
++def test_switched_off_unloads_as_before():
++    sim = Sim(values={"synced_unload": False})
++    assert sim.unload() is True
++    assert [x[:2] for x in sim.log] == [
++        ("extruder", -2), ("extruder", -16.0), ("extruder", -32.0), ("ace", 790.0)]
++
