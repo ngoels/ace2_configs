@@ -1,5 +1,5 @@
 diff --git a/extras/AFC_ACE.py b/extras/AFC_ACE.py
-index f6219d5..e853538 100644
+index 0d46be8..c8b6f64 100644
 --- a/extras/AFC_ACE.py
 +++ b/extras/AFC_ACE.py
 @@ -79,6 +79,8 @@ SENSOR_POLL_S = 0.02
@@ -14,7 +14,7 @@ index f6219d5..e853538 100644
 @@ -191,6 +193,9 @@ class afcACE(afcUnit):
      _uses_firmware_rfid = True
      stage_initial_dist = 0.0
-
+ 
 +    # Only the ACE 2 has a reverse assist, so only it uses the synced unload by default.
 +    _synced_unload_default = False
 +
@@ -52,7 +52,7 @@ index f6219d5..e853538 100644
              cur_lane.disable_buffer()
              cur_lane.sync_to_extruder(gcmd=gcmd)
 @@ -2393,8 +2413,13 @@ class afcACE(afcUnit):
-
+ 
              self._set_hub_state(cur_lane, False)
              afc.save_vars()
 +            unloaded = True
@@ -75,10 +75,10 @@ index f6219d5..e853538 100644
              self._reactive_pulse(slot, moved, self._ace.feed_filament, self.feed_speed,
                                   "feed", state, current, moved)
          # else: within tolerance, nothing to correct this poll.
-@@ -2871,6 +2897,174 @@ class afcACE(afcUnit):
+@@ -2868,6 +2894,174 @@ class afcACE(afcUnit):
              afc.reactor.pause(afc.reactor.monotonic() + 0.5)
          return True
-
+ 
 +    def _assist_is_blocked(self, slot: int) -> bool:
 +        """
 +        True while assist must stay off because the slot's unload failed. A load
@@ -250,7 +250,7 @@ index f6219d5..e853538 100644
      def _clear_toolhead_sensor(
          self, cur_lane: AFCLane, cur_extruder: Any, slot: int, retract_dist: float,
          gcmd: AFCGcmd
-@@ -2956,7 +3150,18 @@ class afcACE(afcUnit):
+@@ -2953,7 +3147,18 @@ class afcACE(afcUnit):
              if (cur_extruder.tool_start == "buffer"
                  and not self._collapse_buffer(cur_lane, slot, gcmd=gcmd)):
                  return False
@@ -270,7 +270,7 @@ index f6219d5..e853538 100644
                  self._log_delta('ACE unload: retracting tool_stn_unload/2 (pre-unwind)')
                  afc.move_e_pos(cur_extruder.tool_stn_unload * -0.5, cur_extruder.tool_unload_speed,
                                 "ACE STN unload", wait_tool=True)
-@@ -4252,7 +4457,9 @@ class afcACE(afcUnit):
+@@ -4249,7 +4454,9 @@ class afcACE(afcUnit):
          """
          if explicit:
              self._assist_suppressed.discard(slot)
@@ -281,7 +281,7 @@ index f6219d5..e853538 100644
              return
          if not (self._ace and self._ace.connected):
              return
-@@ -4396,6 +4603,9 @@ class afcACE(afcUnit):
+@@ -4393,6 +4600,9 @@ class afcACE(afcUnit):
          if (slot is not None
              and slot in self._assist_suppressed):
              return  # manually stopped via AFC_ACE_FEED_ASSIST, leave it off
@@ -292,19 +292,19 @@ index f6219d5..e853538 100644
              and lane is not None
              and self._use_feed_assist(lane)
 diff --git a/extras/AFC_ACE2.py b/extras/AFC_ACE2.py
-index 20a0a7f..3a843be 100644
+index a2b9f64..ff21927 100644
 --- a/extras/AFC_ACE2.py
 +++ b/extras/AFC_ACE2.py
-@@ -1250,16 +1250,20 @@ class ACE2Connection(ACEConnection):
+@@ -1244,16 +1244,20 @@ class ACE2Connection(ACEConnection):
              self._maybe_log_rx(response, "ACE2")
              self._handle_response(response)
-
+ 
 -    def start_rollback_assist(self, slot_index: int, timeout: float = 2.0) -> Any:
 +    def start_rollback_assist(self, slot_index: int, timeout: float = 2.0,
 +                              speed: Optional[float] = None) -> Any:
          """
          Enable rollback assist for a slot and wait for ACK.
-
+ 
          :param slot_index: 0-based slot index.
          :param timeout: Seconds to wait for the ACK.
 +        :param speed: Reel-in speed in mm/s; the encoder's default when None.
@@ -316,12 +316,12 @@ index 20a0a7f..3a843be 100644
 +        if speed is not None:
 +            params["speed"] = speed
 +        return self.send_command("start_rollback_assist", params=params, timeout=timeout)
-
+ 
      def enable_rfid(self) -> None:
          """
-@@ -1285,6 +1289,7 @@ class afcACE2(afcACE):
+@@ -1279,6 +1283,7 @@ class afcACE2(afcACE):
      swaps the serial transport to the V2 protocol."""
-
+ 
      _LOGO_TITLE = "ACE 2 PRO"
 +    _synced_unload_default = True
      # Unlike V1, the ACE 2's insert preload only grips the filament at the slot;
@@ -540,4 +540,3 @@ index 0000000..78558c2
 +    assert sim.unload() is True
 +    assert [x[:2] for x in sim.log] == [
 +        ("extruder", -2), ("extruder", -16.0), ("extruder", -32.0), ("ace", 790.0)]
-+

@@ -1,0 +1,2 @@
+# Patches hold CRLF lines (AFC files use them); never convert line endings.
+*.patch -text
